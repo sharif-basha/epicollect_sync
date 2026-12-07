@@ -24,7 +24,7 @@ Each generated DocType has:
 ## Install
 ```bash
 cd ~/frappe-bench
-bench get-app https://github.com/sharif-basha/epicollect_sync
+bench get-app https://github.com/<your github account>/epicollect_sync
 bench --site yoursite.local install-app epicollect_sync
 bench --site yoursite.local enable-scheduler
 ```
