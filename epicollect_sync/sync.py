@@ -147,6 +147,7 @@ def run_setup(project):
         n_text, n_typed = n_text + a, n_typed + len(typed_keys)
         n_filled += fields.backfill(t, typed_keys)
     dashboards.ensure(p)
+    dashboards.ensure_workspace()
     frappe.db.commit()
     frappe.publish_realtime("msgprint", f"Epicollect Sync ({p.name}): created {n_text} question fields and typed "
                             f"columns for {n_typed} questions; filled typed values on {n_filled} entries.",
@@ -290,11 +291,14 @@ def run_sync(project, trigger="Manual", full_check=False):
             defn_cache["d"] = d
             if targets.ensure_targets(p, d):
                 dashboards.ensure(p)
+                dashboards.ensure_workspace()
             frappe.db.commit()  # keep new targets even if a later target fails and rolls back
         if not targets.project_targets(p.name):
             # First run and the definition could not be read: ask again without hiding the reason (401, 404...).
             d = api.project_definition(p)
-            targets.ensure_targets(p, d)
+            if targets.ensure_targets(p, d):
+                dashboards.ensure(p)
+                dashboards.ensure_workspace()
             frappe.db.commit()
         for t in targets.project_targets(p.name):
             counts = {"fetched": 0, "inserted": 0, "updated": 0, "unchanged": 0, "deleted": 0, "note": ""}

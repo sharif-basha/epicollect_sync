@@ -10,7 +10,7 @@ project gets its own DocType, with one field per question. Built for Frappe/ERPN
 | *Generated DocTypes* | One per form and one per branch question, named `<prefix> <form name>` and `<form DocType> <branch question>`. One record per entry, named by its Epicollect UUID. |
 | **Epicollect Sync Target** | Managed by the app: one per synced form or branch, holding its DocType, checkpoint and field maps. Users never edit it, so an open form can't overwrite the sync state. |
 | **Epicollect Sync Log** | One row per run: status, new / changed / unchanged / deleted counts, a row per form, duration, error trace. |
-| **Epicollect** workspace | Sync health (entries added, syncs and failures this week, daily charts) and shortcuts. |
+| **Epicollect** workspace | Sync health (entries added, syncs and failures this week, daily charts), and a section per project with a shortcut to every synced form and branch. |
 | **Epicollect Viewer** role | Read, report and export access to the synced entries, without System Manager. |
 
 Each generated DocType has:
@@ -103,7 +103,10 @@ With **Email Alerts To** filled in, the app emails:
 - daily, when no new entries have arrived for **Alert if No New Entries for (days)**, although syncs work.
 
 ## Dashboards
-- **Epicollect** workspace: entries added, syncs and failed syncs over the last 7 days, and daily charts.
+- **Epicollect** workspace: entries added, syncs and failed syncs over the last 7 days, and daily charts. Below them,
+  a section per project with a shortcut to each form and branch (showing its number of entries) and to the project
+  dashboard. These are added when forms are created, kept up to date when forms or projects change, and restored by
+  `bench migrate`. Shortcuts you add yourself are left alone.
 - **Epicollect &lt;project&gt;** dashboard, one per project (**Open Dashboard**): for each form and branch, total
   entries, entries in the last 7 days and entries per day; for the main form, entries by collector. They are created
   once and then yours to edit; build more from the typed columns with **Dashboard Chart** or **Report Builder**.

@@ -18,3 +18,14 @@ class EpicollectProject(Document):
 			frappe.throw(f"Not a valid email address: {', '.join(bad)}")
 		if self.inactivity_days and self.inactivity_days < 0:
 			self.inactivity_days = 0
+
+	def on_update(self):
+		if self.has_value_changed("project_name"):
+			from epicollect_sync.dashboards import ensure_workspace
+
+			ensure_workspace()  # section headings use the project name
+
+	def after_delete(self):
+		from epicollect_sync.dashboards import ensure_workspace
+
+		ensure_workspace()

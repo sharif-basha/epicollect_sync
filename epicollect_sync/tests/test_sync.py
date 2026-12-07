@@ -41,10 +41,22 @@ class SyncTestCase(FrappeTestCase):
             }
         ).insert(ignore_permissions=True)
         frappe.db.commit()
+        self.addCleanup(self._remove_project)
         self.api = FakeAPI()
         for p in (patch.object(A, "_session", self.api), patch.object(A.time, "sleep", lambda s: None)):
             p.start()
             self.addCleanup(p.stop)
+
+    def _remove_project(self):
+        """Tests commit, so remove the project's records; its test DocTypes stay but are no longer synced."""
+        frappe.db.rollback()
+        logs = frappe.get_all("Epicollect Sync Log", filters={"project": self.slug}, pluck="name")
+        if logs:
+            frappe.db.delete("Epicollect Sync Log Target", {"parent": ["in", logs]})
+            frappe.db.delete("Epicollect Sync Log", {"name": ["in", logs]})
+        frappe.db.delete("Epicollect Sync Target", {"project": self.slug})
+        frappe.db.delete("Epicollect Project", {"name": self.slug})
+        frappe.db.commit()
 
     # helpers
     def run_sync(self, **kw):
@@ -554,3 +566,74 @@ class TestEmptyNumbers(SyncTestCase):
         self.api.add("F1", f"{self.slug}-r2", ts(5), **self.BLANK)
         self.assertEqual(self.run_sync().status, "Success")
         self.assertIsNone(frappe.db.get_value(dt, f"{self.slug}-r2", age))
+
+
+class TestWorkspaceShortcuts(SyncTestCase):
+    def _page(self):
+        from frappe.desk.desktop import get_desktop_page
+
+        return get_desktop_page(json.dumps({"name": "Epicollect", "title": "Epicollect"}))
+
+    def _ours(self):
+        ws = frappe.get_doc("Workspace", "Epicollect")
+        return [s for s in ws.shortcuts if s.link_to in {t.target_doctype for t in T.project_targets(self.slug)}
+                or (s.url or "").endswith(f"Epicollect {self.slug}")], ws
+
+    def test_setup_adds_a_shortcut_per_form_and_branch(self):
+        S.run_setup(self.slug)
+        ours, ws = self._ours()
+        self.assertEqual({s.link_to for s in ours if s.type == "DocType"},
+                         {self.dt(), self.dt("F2"), self.dt("F1", "F1_br")})
+        self.assertIn(f"/app/dashboard-view/Epicollect {self.slug}", {s.url for s in ours})
+        # every shortcut is placed on the page, and the app's own shortcuts are still there
+        names = {b["data"].get("shortcut_name") for b in json.loads(ws.content) if b["type"] == "shortcut"}
+        self.assertTrue({s.label for s in ours} <= names)
+        self.assertTrue({"Projects", "Sync Logs", "Synced Forms", "Dashboards"} <= {s.label for s in ws.shortcuts})
+        # the desk renders it, with entry counts configured
+        page = {s["label"]: s for s in self._page()["shortcuts"]["items"]}
+        self.assertIn(self.dt(), page)
+        self.assertEqual(page[self.dt()]["format"], "{} entries")
+
+    def test_rebuild_is_idempotent_keeps_user_shortcuts_and_drops_removed_forms(self):
+        S.run_setup(self.slug)
+        ws = frappe.get_doc("Workspace", "Epicollect")
+        ws.append("shortcuts", {"label": f"Mine {self.slug}", "type": "URL", "url": "/app/todo"})
+        self.addCleanup(self._remove_mine)
+        content = json.loads(ws.content) + [{"id": "mine", "type": "shortcut",
+                                             "data": {"shortcut_name": f"Mine {self.slug}", "col": 3}}]
+        ws.content = json.dumps(content)
+        ws.flags.ignore_permissions = True
+        ws.save()
+        from epicollect_sync.dashboards import ensure_workspace
+
+        ensure_workspace()
+        ensure_workspace()
+        ours, ws = self._ours()
+        self.assertEqual(len(ours), 4)  # 3 forms/branches + dashboard, no duplicates
+        self.assertIn(f"Mine {self.slug}", {s.label for s in ws.shortcuts})
+        self.assertIn("mine", {b["id"] for b in json.loads(ws.content)})
+        # a form that is no longer synced loses its shortcut
+        frappe.delete_doc("Epicollect Sync Target", self.targets()[("F1", "F1_br")].name, force=True)
+        ensure_workspace()
+        ours, ws = self._ours()
+        self.assertEqual(len(ours), 3)
+        labels = {s.label for s in ws.shortcuts}
+        dangling = [b for b in json.loads(ws.content)
+                    if b["type"] == "shortcut" and b["data"]["shortcut_name"] not in labels]
+        self.assertEqual(dangling, [])
+
+    def _remove_mine(self):
+        frappe.db.delete("Workspace Shortcut", {"parent": "Epicollect", "label": f"Mine {self.slug}"})
+        content = json.loads(frappe.db.get_value("Workspace", "Epicollect", "content"))
+        content = [b for b in content if b["id"] != "mine"]
+        frappe.db.set_value("Workspace", "Epicollect", "content", json.dumps(content), update_modified=False)
+        frappe.db.commit()
+
+    def test_project_name_is_the_section_heading(self):
+        S.run_setup(self.slug)
+        self.project.reload()
+        self.project.project_name = "Household <Survey>"
+        self.project.save()
+        heads = [b["data"]["text"] for b in json.loads(frappe.db.get_value("Workspace", "Epicollect", "content"))
+                 if b["type"] == "header"]
+        self.assertIn('<span class="h4"><b>Household &lt;Survey&gt;</b></span>', heads)
