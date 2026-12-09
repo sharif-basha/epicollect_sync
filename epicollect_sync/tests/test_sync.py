@@ -8,13 +8,17 @@ from datetime import date
 from unittest.mock import patch
 
 import frappe
+from frappe.model.rename_doc import rename_doc
 from frappe.tests.utils import FrappeTestCase
 from frappe.utils import add_to_date, now_datetime
 
 from epicollect_sync import api as A
 from epicollect_sync import fields as F
+from epicollect_sync import legacy
 from epicollect_sync import notify, sync as S, targets as T
 from epicollect_sync.tests.fakeapi import FakeAPI, ts
+
+LEGACY = T.LEGACY_DT
 
 ANSWERS = {
     "1_age": "34",
@@ -391,13 +395,45 @@ class TestValidation(SyncTestCase):
         self.assertRaises(frappe.ValidationError, p.save)
 
 
+def drop_legacy_doctype(dt=LEGACY):
+    frappe.db.rollback()
+    if frappe.db.exists("DocType", dt):
+        frappe.db.set_value("DocType", dt, "custom", 1)  # a standard DocType without code can't be loaded
+        frappe.delete_doc("DocType", dt, force=True, ignore_permissions=True)
+    frappe.db.sql_ddl(f"drop table if exists `tab{dt}`")
+    frappe.db.commit()
+
+
+def make_legacy_doctype(from_dt=None, with_project=True, custom_fields=()):
+    """Stand in for the standard Epicollect Entry DocType that the app no longer ships: a DocType named
+    Epicollect Entry with custom = 0, optionally without the project column, like a table from 0.1."""
+    drop_legacy_doctype()
+    if from_dt:
+        rename_doc("DocType", from_dt, LEGACY, force=True, ignore_permissions=True, show_alert=False)
+    else:
+        T.create_doctype(LEGACY)
+    for f in custom_fields:  # added while the DocType can still be loaded
+        frappe.get_doc({"doctype": "Custom Field", "dt": LEGACY, **f}).insert(ignore_permissions=True)
+    frappe.db.set_value("DocType", LEGACY, "custom", 0)
+    if not with_project:
+        frappe.db.sql_ddl(f"alter table `tab{LEGACY}` drop column `project`")
+        frappe.db.delete("DocField", {"parent": LEGACY, "fieldname": "project"})
+    frappe.clear_cache(doctype=LEGACY)
+    frappe.db.commit()
+
+
 class TestMigration(FrappeTestCase):
-    def test_settings_to_project(self):
+    def setUp(self):
+        self.addCleanup(drop_legacy_doctype)
+
+    def test_settings_to_project_then_own_doctype(self):
+        """A site still on 0.1: settings become a project, then its entries move to a DocType of their own."""
         from frappe.utils.password import set_encrypted_password
 
         from epicollect_sync.patches.v1_0 import settings_to_project
 
         slug = "legacy-" + frappe.generate_hash(length=6).lower()
+        self.addCleanup(self._remove, slug)
         vals = {
             "project_slug": slug,
             "client_id": "old",
@@ -407,12 +443,15 @@ class TestMigration(FrappeTestCase):
             "field_map": '{"1_age": "q_1_age"}',
             "typed_map": '{"3_loc": {"kind": "location", "fields": {}}}',
         }
+        make_legacy_doctype(with_project=False, custom_fields=[
+            {"fieldname": "q_1_age", "label": "Age", "fieldtype": "Small Text", "insert_after": "raw_json"}])
+        frappe.db.sql(f"insert into `tab{LEGACY}` (name, ec5_uuid, q_1_age, creation, modified) "
+                      "values (%s, %s, '41', now(), now())", (slug + "-1", slug + "-1"))
         for k, v in vals.items():
             frappe.db.sql(
                 "insert into tabSingles (doctype, field, value) values ('Epicollect Settings', %s, %s)", (k, v)
             )
         set_encrypted_password("Epicollect Settings", "Epicollect Settings", "s3cret", "client_secret")
-        frappe.get_doc({"doctype": "Epicollect Entry", "ec5_uuid": slug + "-1"}).insert(ignore_permissions=True)
         settings_to_project.execute()
         p = frappe.get_doc("Epicollect Project", slug)
         self.assertEqual(
@@ -421,11 +460,79 @@ class TestMigration(FrappeTestCase):
         t = T.project_targets(slug)[0]
         self.assertEqual(
             (t.target_doctype, t.last_uploaded_at, t.location_key),
-            ("Epicollect Entry", "2026-01-01T00:00:00.000Z", "3_loc"),
+            (LEGACY, "2026-01-01T00:00:00.000Z", "3_loc"),
         )
-        self.assertEqual(frappe.db.get_value("Epicollect Entry", slug + "-1", "project"), slug)
         self.assertFalse(frappe.db.sql("select 1 from tabSingles where doctype='Epicollect Settings'"))
+
+        self.assertEqual(legacy.run(), "deleted")
+        dt = T.project_targets(slug)[0].target_doctype
+        self.assertEqual(dt, f"Legacy {slug[7:].title()} Form 1")
+        self.assertEqual(frappe.db.get_value(dt, slug + "-1", ["project", "q_1_age"]), (slug, "41"))
+        self.assertEqual(frappe.get_meta(dt).get_field("q_1_age").label, "Age")
+        self.assertFalse(frappe.db.exists("DocType", LEGACY))
+        self.assertFalse(frappe.db.table_exists(LEGACY))
+        self.assertFalse(frappe.db.exists("Custom Field", {"dt": LEGACY}))
+
+    def _remove(self, slug):
         frappe.db.rollback()
+        frappe.db.delete("Epicollect Sync Target", {"project": slug})
+        frappe.db.delete("Epicollect Project", {"name": slug})
+        frappe.db.commit()
+
+
+class TestMoveToOwnDocType(SyncTestCase):
+    """A project upgraded from 0.1 syncs its first form into Epicollect Entry; the patch moves it out."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(drop_legacy_doctype)
+        self.seed(4)
+        self.api.add("F2", f"{self.slug}-m1", ts(20), ec5_parent_uuid=f"{self.slug}-h0", **{"1_mname": "Asha"})
+        self.api.add("F1", f"{self.slug}-b1", ts(21), branch="F1_br", ec5_branch_owner_uuid=f"{self.slug}-h1",
+                     **{"5_kind": "Cow", "6_n": "2"})
+        self.assertEqual(self.run_sync().status, "Success")
+        # Turn the first form's DocType and its branch DocType into what an upgraded site has.
+        self.household, self.branch = self.dt("F1"), self.dt("F1", "F1_br")
+        drop_legacy_doctype(f"{LEGACY} Livestock")
+        self.addCleanup(drop_legacy_doctype, f"{LEGACY} Livestock")
+        rename_doc("DocType", self.branch, f"{LEGACY} Livestock", force=True, ignore_permissions=True,
+                   show_alert=False)
+        make_legacy_doctype(from_dt=self.household)
+        for key, dt in ((("F1", ""), LEGACY), (("F1", "F1_br"), f"{LEGACY} Livestock")):
+            self.targets()[key].db_set({"target_doctype": dt, "title_label": dt})
+        frappe.db.sql("""insert into tabComment (name, comment_type, reference_doctype, reference_name, content,
+            creation, modified) values (%s, 'Comment', %s, %s, 'checked', now(), now())""",
+                      (frappe.generate_hash(), LEGACY, f"{self.slug}-h2"))
+        frappe.db.commit()
+
+    def test_moves_entries_links_and_comments_then_deletes_epicollect_entry(self):
+        self.assertEqual(legacy.run(), "deleted")
+        self.assertEqual((self.dt("F1"), self.dt("F1", "F1_br")), (self.household, self.branch))
+        self.assertEqual(frappe.db.count(self.household, {"project": self.slug}), 4)
+        self.assertEqual(self.row(f"{self.slug}-h3").get(self.tfield("1_age")), 33)
+        self.assertEqual(frappe.db.get_value(self.branch, {"parent_entry": f"{self.slug}-h1"}, "q_5_kind"), "Cow")
+        for child in (self.dt("F2"), self.branch):
+            self.assertEqual(frappe.get_meta(child).get_field("parent_entry").options, self.household)
+        self.assertEqual(frappe.db.get_value("Comment", {"content": "checked", "reference_name": f"{self.slug}-h2"},
+                                             "reference_doctype"), self.household)
+        self.assertFalse(frappe.db.exists("DocType", LEGACY))
+        self.assertFalse(frappe.db.table_exists(LEGACY))
+        dash = frappe.get_doc("Dashboard", f"Epicollect {self.slug}")
+        self.assertTrue(all(frappe.db.get_value("Number Card", c.card, "document_type") != LEGACY for c in dash.cards))
+        # Syncing carries on into the new DocTypes, with nothing to add or change.
+        log = self.run_sync()
+        self.assertEqual((log.status, log.inserted, log.updated), ("Success", 0, 0))
+        self.assertEqual(legacy.run(), "absent")
+
+    def test_rows_of_other_projects_keep_epicollect_entry_as_a_site_doctype(self):
+        frappe.db.sql(f"insert into `tab{LEGACY}` (name, ec5_uuid, project, creation, modified) "
+                      "values ('stray-1', 'stray-1', 'gone-project', now(), now())")
+        frappe.db.commit()
+        self.assertEqual(legacy.run(), "kept")
+        self.assertEqual(self.dt("F1"), self.household)
+        self.assertEqual(frappe.db.count(self.household, {"project": self.slug}), 4)
+        self.assertEqual(frappe.db.get_value("DocType", LEGACY, "custom"), 1)
+        self.assertEqual(frappe.get_all(LEGACY, pluck="name"), ["stray-1"])
 
 
 class TestParsing(FrappeTestCase):

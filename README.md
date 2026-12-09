@@ -112,10 +112,22 @@ With **Email Alerts To** filled in, the app emails:
   once and then yours to edit; build more from the typed columns with **Dashboard Chart** or **Report Builder**.
 - **Map** view on every generated DocType: `/app/<doctype>/view/map`.
 
-## Upgrading from 0.1
+## Upgrading from 0.1 (and the old Epicollect Entry DocType)
 `bench --site yoursite.local migrate` moves the old **Epicollect Settings** into an **Epicollect Project**
-(credentials, checkpoint, field maps), keeps your data in the existing **Epicollect Entry** DocType for the first
-form, and removes Epicollect Settings. The next sync adds DocTypes for any other forms and branches.
+(credentials, checkpoint, field maps) and removes Epicollect Settings.
+
+Version 0.1 kept its one form in a DocType called **Epicollect Entry**, and versions up to 1.0.2 kept syncing the
+first form of an upgraded project there. The app no longer has that DocType. On `migrate`, that form gets its own
+DocType named like the others (`<prefix> <form name>`), and the following move with it: entries, fields (including
+any you added by hand), comments, attachments, reports, charts and number cards. Its branch DocTypes
+(`Epicollect Entry <branch>`) are renamed to match, and other forms' links point at the new DocType. Checkpoints
+stay, so the next sync carries on where it left off.
+
+Then Epicollect Entry is deleted. If it still holds entries that belong to no project on the site, it is kept as
+a site DocType instead, so those rows stay readable.
+
+Anything that reads the database table directly (reports in SQL, exports to another database) must switch from
+`tabEpicollect Entry` to the new table. The new name is on the project's **Epicollect Sync Target** rows.
 
 ## Notes
 - Only one sync or set-up runs at a time per project. If you click a button while one is running, you are told so.
@@ -134,7 +146,8 @@ form, and removes Epicollect Settings. The next sync adds DocTypes for any other
 |---|---|
 | Sync Log: *Epicollect's limit on new access tokens is reached* | See [Access tokens](#access-tokens-and-epicollects-limit). Wait the minutes shown; it resumes on its own. |
 | Sync Log: *HTTP 401 with a valid access token* | The client can't read this project, or the Project Slug is wrong. Check both in Epicollect. |
-| Entries of some forms are not in **Epicollect Entry** | Each form and branch has its own DocType (see **Epicollect Sync Target**). Epicollect Entry holds only the first form of a project upgraded from 0.1. |
+| Where are the entries of a form? | Each form and branch has its own DocType, listed on **Epicollect Sync Target** and in the Epicollect workspace. |
+| *Module import failed for Epicollect Entry* | The app was updated but `bench migrate` hasn't run yet. Run it: it moves the old form to its own DocType. |
 | Answers don't show in the list | The list shows only title, upload time and collector. Open an entry, or use **Report view** and pick columns. |
 | A form has fewer entries than Epicollect | Check the latest Sync Log for errors. Then **Sync > Reset Checkpoints** and **Sync Now**: everything is re-read, unchanged entries are skipped. |
 | *Column '..._num' cannot be null* (versions before 1.0.2) | Update the app; the next sync repairs the columns. |
