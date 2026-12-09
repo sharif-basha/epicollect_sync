@@ -1,5 +1,6 @@
 """Move version 0.1's single Epicollect Settings into an Epicollect Project with one sync target that keeps
-using the existing Epicollect Entry DocType, its fields, field maps and checkpoint."""
+using the existing Epicollect Entry DocType, its fields, field maps and checkpoint. The next patch
+(retire_epicollect_entry) then moves that form to a DocType of its own."""
 import frappe
 from frappe.utils.password import get_decrypted_password
 
@@ -24,7 +25,8 @@ def execute():
 			"last_uploaded_at": vals.get("last_uploaded_at") or "", "field_map": vals.get("field_map") or "{}",
 			"typed_map": vals.get("typed_map") or "{}", "location_key": _first_location(vals.get("typed_map")),
 		}).insert(ignore_permissions=True)
-		frappe.db.sql("update `tabEpicollect Entry` set project=%s where ifnull(project, '')=''", p.name)
+		if frappe.db.has_column("Epicollect Entry", "project"):  # a table from 0.1 has none
+			frappe.db.sql("update `tabEpicollect Entry` set project=%s where ifnull(project, '')=''", p.name)
 		frappe.db.sql("update `tabEpicollect Sync Log` set project=%s where ifnull(project, '')=''", p.name)
 	frappe.db.delete("Singles", {"doctype": "Epicollect Settings"})
 	frappe.db.delete("__Auth", {"doctype": "Epicollect Settings"})

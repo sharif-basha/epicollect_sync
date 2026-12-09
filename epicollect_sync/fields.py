@@ -127,8 +127,8 @@ def ensure_nullable(t, tm=None):
 
 
 def _create(dt, fields):
-    """Generated DocTypes get real fields in one save (one ALTER TABLE); the standard Epicollect Entry
-    DocType gets Custom Fields, as app DocTypes can't be edited on a site."""
+    """Generated DocTypes get real fields in one save (one ALTER TABLE); a standard DocType (Epicollect Entry,
+    before it is retired) gets Custom Fields, as app DocTypes can't be edited on a site."""
     if not frappe.db.get_value("DocType", dt, "custom"):
         create_custom_fields({dt: fields}, update=True)
         return
