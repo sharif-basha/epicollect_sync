@@ -6,7 +6,7 @@ import copy
 
 class Resp:
     def __init__(s, status, body, headers=None):
-        s.status_code, s._b, s.headers = status, body, headers or {}
+        s.status_code, s._b, s.headers, s.reason = status, body, headers or {}, ""
 
     def json(s):
         return copy.deepcopy(s._b)
@@ -78,12 +78,20 @@ DEFINITION = {
 }
 
 
+def error(status, code, title):
+    """An error the way Epicollect sends it."""
+    return Resp(status, {"errors": [{"code": code, "title": title, "source": "middleware"}]})
+
+
+DENIED = (404, "ec5_256", "Access denied.")  # Epicollect's answer to a missing, bad or refused token
+
+
 class FakeAPI:
     def __init__(s):
         s.data = {}  # (form_ref, branch_ref) -> {uuid: entry}
         s.token_calls = 0
         s.token_status = []  # (status, headers) answers for the next token requests
-        s.unauthorized = False  # answer 401 to every export request
+        s.unauthorized = False  # refuse the token on every export request, as Epicollect does
         s.calls = []
         s.project = copy.deepcopy(DEFINITION)
         s.fail = []  # status codes to return before succeeding
@@ -107,7 +115,7 @@ class FakeAPI:
         params = dict(params or {})
         s.calls.append((url, params))
         if s.unauthorized:
-            return Resp(401, {})
+            return error(*DENIED)
         if s.on_request:
             s.on_request(len(s.calls))
         if s.fail:
@@ -115,7 +123,7 @@ class FakeAPI:
         if s.fail_when and s.fail_when(params):
             return Resp(503, {})
         if "/export/project/" in url:
-            return Resp(200, s.project) if s.project else Resp(404, {})
+            return Resp(200, s.project) if s.project else error(404, "ec5_11", "Project does not exist.")
         form = params.get("form_ref") or s.project["data"]["project"]["forms"][0]["ref"]
         rows = sorted(s.data.get((form, params.get("branch_ref")), {}).values(), key=lambda e: e["uploaded_at"])
         if params.get("filter_from"):

@@ -94,8 +94,12 @@ Epicollect limits how many access tokens a client can request per hour.
   skips the project until then. Syncing then resumes on its own, from each form's checkpoint.
 - Don't keep clicking **Sync Now** or **Test Connection** while waiting: requests during the wait can extend it.
 - Other tools using the same client ID share the limit. Give this Frappe site its own client in Epicollect.
-- A 401 with a fresh token means the client may not read this project (or the slug is wrong); the app reports
-  it instead of asking for more tokens.
+- Epicollect answers a missing, expired or refused token with **HTTP 404, `ec5_256` Access denied** (not 401).
+  The app then gets one new token, unless its token is only minutes old. If the new token is refused too, the
+  run stops with one message instead of failing every form, and no more tokens are requested.
+- Requests are spaced 15 seconds apart. Epicollect allows 5 a minute and can suspend API access for a project
+  whose requests keep exceeding its limits. A first sync of a large project takes a while: about 2,000 entries
+  a minute with 500 per page.
 
 ## Alerts
 With **Email Alerts To** filled in, the app emails:
@@ -134,7 +138,7 @@ Anything that reads the database table directly (reports in SQL, exports to anot
 - Entries are fetched in `uploaded_at` order, using the newest entry seen as the start of the next request (not
   page numbers), so entries edited during a run are never skipped. If Epicollect ever returns entries out of
   order, the run stops without moving the checkpoint.
-- Network errors, HTTP 5xx and 429 are retried with backoff. A failure in one form is logged and the other forms
+- Network errors, HTTP 5xx and 429 are retried with backoff. Other errors show Epicollect's code and message. A failure in one form is logged and the other forms
   still sync. A killed run (timeout, worker restart) is marked Failed at the start of the next one. Sync logs
   older than 90 days are deleted.
 - Never commit credentials. The client secret is stored encrypted by Frappe's Password field.
@@ -145,7 +149,8 @@ Anything that reads the database table directly (reports in SQL, exports to anot
 | Symptom | Cause and fix |
 |---|---|
 | Sync Log: *Epicollect's limit on new access tokens is reached* | See [Access tokens](#access-tokens-and-epicollects-limit). Wait the minutes shown; it resumes on its own. |
-| Sync Log: *HTTP 401 with a valid access token* | The client can't read this project, or the Project Slug is wrong. Check both in Epicollect. |
+| Sync Log: *Epicollect denied access to project … Access denied. (ec5_256)* | Epicollect refused a new access token too. In Epicollect (Project > Details > API), check that the client app still exists and belongs to this project, and that the client ID and secret match the Epicollect Project here (enter a regenerated secret again). If they do, Epicollect may have suspended API access for the project: contact Epicollect support. |
+| Sync Log: *HTTP 404 … Project does not exist. (ec5_11)* | The Project Slug is wrong, or the project was renamed or deleted in Epicollect. |
 | Where are the entries of a form? | Each form and branch has its own DocType, listed on **Epicollect Sync Target** and in the Epicollect workspace. |
 | *Module import failed for Epicollect Entry* | The app was updated but `bench migrate` hasn't run yet. Run it: it moves the old form to its own DocType. |
 | Answers don't show in the list | The list shows only title, upload time and collector. Open an entry, or use **Report view** and pick columns. |

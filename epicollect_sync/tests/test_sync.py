@@ -607,28 +607,70 @@ class TestTokenLimit(SyncTestCase):
         self.assertEqual(self.run_sync().status, "Success")
         self.assertEqual(self.api.token_calls, 2)
 
-    def test_401_with_fresh_token_does_not_request_more_tokens(self):
+    def test_refused_fresh_token_stops_the_run_without_more_tokens(self):
+        """Epicollect refuses a token with HTTP 404 and ec5_256: one clear message, not one 404 per form."""
         self.seed(2)
+        self.api.add("F2", f"{self.slug}-m0", ts(20))
+        S.run_setup(self.slug)
         self.api.unauthorized = True
+        calls = len(self.api.calls)
         log = self.run_sync()
         self.assertEqual(log.status, "Failed")
-        self.assertIn("HTTP 401", log.error)
+        self.assertIn("denied access to project", log.error)
+        self.assertIn("Access denied. (ec5_256)", log.error)
+        self.assertNotIn("Traceback", log.error)
+        self.assertEqual(self.api.token_calls, 1)
+        self.assertEqual(len(self.api.calls) - calls, 1)  # stopped at the first refusal (the definition)
+        # Refused on a form's entries: that form is noted and the others are not tried.
+        self.api.unauthorized = False
+        with patch.object(S, "_definition", lambda p: None):
+            self.api.unauthorized = True
+            log = self.run_sync()
+        self.assertEqual([d.note for d in log.details], ["Not synced: Epicollect denied access."])
         self.assertEqual(self.api.token_calls, 1)
 
-    def test_401_with_old_token_gets_one_new_token(self):
+    def test_refused_old_token_gets_one_new_token(self):
         self.seed(1)
         frappe.cache().set_value(A.token_key(self.project), {"token": "old", "at": 0}, expires_in_sec=600)
         real = self.api.get
-        from epicollect_sync.tests.fakeapi import Resp
+        from epicollect_sync.tests.fakeapi import DENIED, error
 
         def get(url, headers=None, **k):
             if headers["Authorization"] == "Bearer old":
-                return Resp(401, {})
+                return error(*DENIED)
             return real(url, headers=headers, **k)
 
         with patch.object(self.api, "get", get):
             self.assertEqual(self.run_sync().status, "Success")
         self.assertEqual(self.api.token_calls, 1)
+
+    def test_other_errors_carry_epicollects_code(self):
+        from epicollect_sync.tests.fakeapi import error
+
+        self.seed(1)
+        S.run_setup(self.slug)
+        real = self.api.get
+
+        def get(url, params=None, **k):
+            if (params or {}).get("form_ref") == "F2":
+                return error(400, "ec5_15", "Form does not exist.")
+            return real(url, params=params, **k)
+
+        with patch.object(self.api, "get", get):
+            log = self.run_sync()
+        self.assertEqual(log.status, "Failed")
+        self.assertIn("HTTP 400", log.error)
+        self.assertIn("Form does not exist. (ec5_15)", log.error)
+        self.assertIn("deleted in Epicollect", log.error)
+        self.assertEqual(log.inserted, 1)  # the other forms still synced
+
+    def test_requests_are_spaced(self):
+        slept = []
+        with patch.object(A.time, "sleep", slept.append), patch.object(A, "_last_request", 0.0):
+            A._pace()
+            A._pace()
+        self.assertEqual(len(slept), 1)
+        self.assertAlmostEqual(slept[0], A.REQUEST_INTERVAL, delta=1)
 
 
 class TestEmptyNumbers(SyncTestCase):

@@ -14,7 +14,8 @@ PROJECT = "Epicollect Project"
 TARGET = "Epicollect Sync Target"
 LOG = "Epicollect Sync Log"
 OVERLAP_MIN = 5
-JOB_TIMEOUT = 3 * 3600
+JOB_TIMEOUT = 6 * 3600  # a first sync of a large project is paced by Epicollect's rate limit
+STOP = (api.TokenLimitReached, api.AccessDenied)  # no form can sync: end the run with one clear message
 FULL_CHECK_DAYS = {"Daily": 1, "Weekly": 7}
 # A full check only marks entries as deleted if Epicollect still returns at least this share of them,
 # so an API glitch that returns too few entries can't flag most of the data as deleted.
@@ -117,7 +118,7 @@ def _project(name):
 def _definition(p):
     try:
         return api.project_definition(p)
-    except api.TokenLimitReached:
+    except STOP:
         raise
     except Exception:
         frappe.log_error(title=f"Epicollect: could not read project definition of {p.name}",
@@ -306,11 +307,12 @@ def run_sync(project, trigger="Manual", full_check=False):
             any_full = any_full or full
             try:
                 _sync_target(p, t, full, defn_cache, counts)
-            except api.TokenLimitReached as e:
+            except STOP as e:
                 # No form can sync without a token: stop here instead of asking again for each form.
                 frappe.db.rollback()
                 status, err = "Failed", err + str(e)
-                counts["note"] = "Not synced: Epicollect token limit reached."
+                counts["note"] = ("Not synced: Epicollect token limit reached." if isinstance(e, api.TokenLimitReached)
+                                  else "Not synced: Epicollect denied access.")
                 details.append({"target": t.name, "target_doctype": t.target_doctype, **counts})
                 break
             except Exception:
@@ -320,7 +322,7 @@ def run_sync(project, trigger="Manual", full_check=False):
                 err += f"--- {t.target_doctype}\n{tb}\n"
                 counts["note"] = (counts["note"] + " " if counts["note"] else "") + "Failed: see the error below."
             details.append({"target": t.name, "target_doctype": t.target_doctype, **counts})
-    except api.TokenLimitReached as e:
+    except STOP as e:
         frappe.db.rollback()
         status, err = "Failed", err + str(e)
     except Exception:
