@@ -680,9 +680,11 @@ class TestTokenLimit(SyncTestCase):
         self.assertEqual(self.api.token_calls, 3)
         # Three failed lookups: a clear message, and the next sync tries again.
         frappe.cache().delete_value(A.token_key(self.project))
+        calls = self.api.token_calls
         self.api.token_errors = [dns_error(), dns_error(), dns_error()]
-        log = self.run_sync()
-        self.assertIn("Could not connect to five.epicollect.net", log.error)
+        with self.assertRaisesRegex(RuntimeError, "Could not connect to five.epicollect.net"):
+            A.token(self.project)
+        self.assertEqual(self.api.token_calls - calls, 3)
         # A connection lost after the request was sent may have issued a token: not repeated.
         frappe.cache().delete_value(A.token_key(self.project))
         calls = self.api.token_calls
