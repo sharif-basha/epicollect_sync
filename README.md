@@ -138,7 +138,9 @@ Anything that reads the database table directly (reports in SQL, exports to anot
 - Entries are fetched in `uploaded_at` order, using the newest entry seen as the start of the next request (not
   page numbers), so entries edited during a run are never skipped. If Epicollect ever returns entries out of
   order, the run stops without moving the checkpoint.
-- Network errors, HTTP 5xx and 429 are retried with backoff. Other errors show Epicollect's code and message. A failure in one form is logged and the other forms
+- Network errors, HTTP 5xx and 429 are retried with backoff. Other errors show Epicollect's code and message.
+  Getting a token is retried only when the request never reached Epicollect (a failed name lookup or refused
+  connection), because each token that does arrive counts against Epicollect's hourly limit. A failure in one form is logged and the other forms
   still sync. A killed run (timeout, worker restart) is marked Failed at the start of the next one. Sync logs
   older than 90 days are deleted.
 - Never commit credentials. The client secret is stored encrypted by Frappe's Password field.

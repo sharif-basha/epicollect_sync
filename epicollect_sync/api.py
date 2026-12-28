@@ -1,11 +1,13 @@
 """Epicollect5 API client: access tokens, retries, keyset pagination and project definition parsing."""
 import hashlib
+import socket
 import time
 from datetime import datetime, timedelta, timezone
 
 import frappe
 import requests
 from dateutil import parser as dtparser
+from urllib3.exceptions import NewConnectionError
 from frappe.utils import strip_html
 
 BASE = "https://five.epicollect.net/api"
@@ -96,6 +98,26 @@ def _denied(p, errs):
         "contact Epicollect support.")
 
 
+TOKEN_ATTEMPTS = 3  # for failures before the token request reaches Epicollect
+
+
+def _not_sent(exc):
+    """True if the request never reached Epicollect: the name lookup failed (a temporary DNS outage) or the
+    connection could not be opened. Only then may the token request be repeated, as a request that did
+    arrive would use up one of the few new tokens Epicollect allows per hour."""
+    pending, seen = [exc], set()
+    while pending:
+        e = pending.pop()
+        if id(e) in seen:
+            continue
+        seen.add(id(e))
+        if isinstance(e, (socket.gaierror, NewConnectionError, ConnectionRefusedError)):
+            return True
+        pending += [x for x in (e.__cause__, e.__context__, getattr(e, "reason", None), *getattr(e, "args", ()))
+                    if isinstance(x, BaseException)]
+    return False
+
+
 def _retry_after(r, default):
     try:
         return min(max(float(r.headers.get("Retry-After")), 1), MAX_BACKOFF)
@@ -146,9 +168,20 @@ def token(p, force=False):
         return cached["token"]
     if wait := blocked_for(p):
         raise _limit_error(wait)
-    r = http().post(f"{BASE}/oauth/token", timeout=30, json={
-        "grant_type": "client_credentials", "client_id": p.client_id,
-        "client_secret": p.get_password("client_secret")})
+    for attempt in range(1, TOKEN_ATTEMPTS + 1):
+        try:
+            r = http().post(f"{BASE}/oauth/token", timeout=30, json={
+                "grant_type": "client_credentials", "client_id": p.client_id,
+                "client_secret": p.get_password("client_secret")})
+            break
+        except requests.ConnectionError as e:
+            if not _not_sent(e):
+                raise
+            if attempt == TOKEN_ATTEMPTS:
+                raise RuntimeError("Could not connect to five.epicollect.net to get an access token (the name "
+                                   "lookup or connection failed). Check this server's internet and DNS settings; "
+                                   "the next sync tries again.") from e
+            time.sleep(2 ** attempt)  # 2 s, then 4 s
     if r.status_code == 429:
         try:
             wait = int(float(r.headers.get("Retry-After")))
