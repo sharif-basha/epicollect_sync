@@ -14,6 +14,9 @@ MAX_PER_PAGE = 1000
 MAX_ATTEMPTS = 6        # per HTTP request
 MAX_BACKOFF = 300       # seconds
 MAX_REQUESTS = 100_000  # safety stop for the page loop
+# Epicollect allows 5 requests a minute for entries and for project definitions, and asks apps to stay well
+# below that: a project whose scripts keep hitting the limit can have its API access suspended.
+REQUEST_INTERVAL = 15   # seconds between requests (4 a minute at most)
 NO_ANSWER = {"group", "branch", "readme"}  # containers and notes: no answer of their own
 
 
@@ -45,6 +48,54 @@ def http():
     return _session
 
 
+_last_request = 0.0
+
+
+def _pace():
+    """Space requests REQUEST_INTERVAL apart within this worker."""
+    global _last_request
+    wait = _last_request + REQUEST_INTERVAL - time.monotonic()
+    if wait > 0:
+        time.sleep(wait)
+    _last_request = time.monotonic()
+
+
+def _errors(r):
+    """Epicollect's error objects ({"errors": [{"code": "ec5_256", "title": "Access denied."}]}) as (code, title)."""
+    try:
+        errs = r.json().get("errors") or []
+    except (ValueError, AttributeError):
+        return []
+    return [(str(e.get("code") or ""), str(e.get("title") or "")) for e in errs if isinstance(e, dict)]
+
+
+def _describe(errs):
+    return "; ".join(f"{title} ({code})" if code else title for code, title in errs)
+
+
+# Epicollect answers a missing, invalid, expired or refused token with HTTP 404 and ec5_256, not 401.
+DENIED = {"ec5_256", "ec5_13", "ec5_70", "ec5_71", "ec5_77", "ec5_78"}
+HINTS = {
+    "ec5_11": "Check the Project Slug: it is the part after /project/ in the project's address in Epicollect.",
+    "ec5_15": "The form may have been deleted in Epicollect.",
+    "ec5_99": "The branch question may have been deleted in Epicollect.",
+}
+
+
+class AccessDenied(RuntimeError):
+    """Epicollect refuses this client access to the project, also with a new token. No form can sync."""
+
+
+def _denied(p, errs):
+    return AccessDenied(
+        f"Epicollect denied access to project '{p.project_slug}': {_describe(errs) or 'HTTP 401'}, also with a "
+        "new access token. In Epicollect (Project > Details > API), check that the client app still exists, "
+        "that it belongs to this project, and that its client ID and secret are the ones on this Epicollect "
+        "Project (a regenerated secret must be entered here again). If they are, Epicollect may have "
+        "suspended API access for the project (it does so when requests keep exceeding its rate limits): "
+        "contact Epicollect support.")
+
+
 def _retry_after(r, default):
     try:
         return min(max(float(r.headers.get("Retry-After")), 1), MAX_BACKOFF)
@@ -63,7 +114,7 @@ class TokenLimitReached(RuntimeError):
 
 
 TOKEN_BLOCK_DEFAULT = 3600  # seconds, when Epicollect gives no Retry-After
-FRESH_TOKEN_SEC = 300       # a token younger than this is never replaced because of a 401
+FRESH_TOKEN_SEC = 300       # a token younger than this is never replaced because it was refused
 
 
 def _block_key(p):
@@ -86,7 +137,7 @@ def _limit_error(seconds):
 
 def token(p, force=False):
     """Cached access token. Epicollect limits new tokens per hour, so a token is requested only when the
-    cached one is missing or expired, or when a 401 shows that an older token was revoked."""
+    cached one is missing or expired, or when Epicollect refuses an older token."""
     cache, key = frappe.cache(), token_key(p)
     # expires=True: Frappe otherwise remembers a miss for the whole job, so a token saved later in the
     # same job would never be read back and every request would ask Epicollect for a new token.
@@ -116,10 +167,12 @@ def token(p, force=False):
 
 
 def get(p, path, params=None):
-    """GET with bounded retries: 429 (honours Retry-After), 5xx, timeouts and dropped connections."""
+    """GET with bounded retries: 429 (honours Retry-After), 5xx, timeouts and dropped connections.
+    A refused token gets one new token (unless it is only minutes old); other errors carry Epicollect's code."""
     wait, refreshed = 2, False
     for attempt in range(1, MAX_ATTEMPTS + 1):
         last = attempt == MAX_ATTEMPTS
+        _pace()
         try:
             r = http().get(BASE + path, headers={"Authorization": f"Bearer {token(p)}"},
                            params=params, timeout=60)
@@ -129,20 +182,24 @@ def get(p, path, params=None):
             time.sleep(wait)
             wait = min(wait * 2, MAX_BACKOFF)
             continue
-        if r.status_code == 401 and not refreshed:
-            # Replaces the token only if it is older than a few minutes: a 401 with a fresh token means
-            # access is refused (client not allowed on this project), and a new token would not help.
-            refreshed = True
-            if token(p) != token(p, force=True):
-                continue
-            raise RuntimeError(f"Epicollect refused access to {path} (HTTP 401) with a valid access token. "
-                               "Check that this client belongs to the project and that the Project Slug is right.")
         if (r.status_code == 429 or r.status_code >= 500) and not last:
             time.sleep(_retry_after(r, wait) if r.status_code == 429 else wait)
             wait = min(wait * 2, MAX_BACKOFF)
             continue
-        r.raise_for_status()
-        return r.json()
+        if r.status_code < 400:
+            return r.json()
+        errs = _errors(r)
+        if r.status_code in (401, 403) or any(code in DENIED for code, _ in errs):
+            # Replace the token only if it is older than a few minutes: refused with a fresh token means the
+            # client may not read this project, and asking for more tokens would only hit the token limit.
+            if not refreshed:
+                refreshed = True
+                if token(p) != token(p, force=True):
+                    continue
+            raise _denied(p, errs)
+        hint = " ".join(HINTS[c] for c, _ in errs if c in HINTS)
+        raise RuntimeError(f"Epicollect answered HTTP {r.status_code} for {path}: "
+                           f"{_describe(errs) or getattr(r, 'reason', '') or 'no details'}. {hint}".strip())
     raise RuntimeError(f"Epicollect request {path} failed after {MAX_ATTEMPTS} attempts")
 
 
@@ -188,7 +245,6 @@ def pages(p, t, since=None):
             cursor, page = newest, 1
         else:  # whole page shares the cursor's timestamp: step through it by page number
             page += 1
-        time.sleep(1)
     raise RuntimeError("Epicollect Sync stopped: too many requests in one run")
 
 
