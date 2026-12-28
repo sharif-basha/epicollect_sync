@@ -91,6 +91,7 @@ class FakeAPI:
         s.data = {}  # (form_ref, branch_ref) -> {uuid: entry}
         s.token_calls = 0
         s.token_status = []  # (status, headers) answers for the next token requests
+        s.token_errors = []  # exceptions to raise for the next token requests
         s.unauthorized = False  # refuse the token on every export request, as Epicollect does
         s.calls = []
         s.project = copy.deepcopy(DEFINITION)
@@ -106,6 +107,8 @@ class FakeAPI:
 
     def post(s, url, json=None, timeout=None):
         s.token_calls += 1
+        if s.token_errors:
+            raise s.token_errors.pop(0)
         if s.token_status:
             status, headers = s.token_status.pop(0)
             return Resp(status, {}, headers)

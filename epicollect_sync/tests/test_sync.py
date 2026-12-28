@@ -664,6 +664,33 @@ class TestTokenLimit(SyncTestCase):
         self.assertIn("deleted in Epicollect", log.error)
         self.assertEqual(log.inserted, 1)  # the other forms still synced
 
+    def test_token_request_retried_after_dns_failure_only(self):
+        import socket
+
+        import requests
+
+        def dns_error():
+            e = requests.ConnectionError("Max retries exceeded")
+            e.__cause__ = socket.gaierror(-3, "Temporary failure in name resolution")
+            return e
+
+        self.seed(1)
+        self.api.token_errors = [dns_error(), dns_error()]
+        self.assertEqual(self.run_sync().status, "Success")
+        self.assertEqual(self.api.token_calls, 3)
+        # Three failed lookups: a clear message, and the next sync tries again.
+        frappe.cache().delete_value(A.token_key(self.project))
+        self.api.token_errors = [dns_error(), dns_error(), dns_error()]
+        log = self.run_sync()
+        self.assertIn("Could not connect to five.epicollect.net", log.error)
+        # A connection lost after the request was sent may have issued a token: not repeated.
+        frappe.cache().delete_value(A.token_key(self.project))
+        calls = self.api.token_calls
+        self.api.token_errors = [requests.ConnectionError("Connection reset by peer")]
+        with self.assertRaises(requests.ConnectionError):
+            A.token(self.project)
+        self.assertEqual(self.api.token_calls - calls, 1)
+
     def test_requests_are_spaced(self):
         slept = []
         with patch.object(A.time, "sleep", slept.append), patch.object(A, "_last_request", 0.0):
